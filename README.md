@@ -24,7 +24,7 @@ Clone the repository and install dependencies:
 
 ```bash
 git clone https://github.com/aleksei-semenov/mesh-interpolation-tools.git
-cd meshinterp
+cd mesh-interpolation-tools
 pip install -r requirements.txt
 ```
 
