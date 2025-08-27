@@ -23,7 +23,7 @@ This package is useful for geophysics, climate/ocean modeling, and numerical met
 Clone the repository and install dependencies:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/meshinterp.git
+git clone https://github.com/aleksei-semenov/mesh-interpolation-tools.git
 cd meshinterp
 pip install -r requirements.txt
 ```
