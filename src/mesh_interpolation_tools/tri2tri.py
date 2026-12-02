@@ -1,4 +1,6 @@
 import numpy as np
+from matplotlib.tri import Triangulation
+from .reconstruction import sample_values
 import matplotlib.pyplot as plt
 import math
 from scipy.spatial import Delaunay
@@ -79,147 +81,158 @@ def interpolate_from_source(pt, source_triangles, source_values):
 # Weight calculation for triangle-to-triangle interpolation
 # --------------------------------
 
-def calculate_tri2tri_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, 
-                             k_subdivide=3, n_processes=None):
+def _source_children(args):
+    """Child centroids of one source triangle (package midpoint subdivision)."""
+    s_idx, tri_vertices, k_subdivide = args
+    return s_idx, np.asarray(subdivide_triangle_iterative(tri_vertices, k_subdivide))
+
+
+def calculate_tri2tri_weights(nodes_src, elem_src, nodes_tgt, elem_tgt,
+                              k_subdivide=3, n_processes=None, reconstruction='constant'):
     """
-    Calculate interpolation weights from source triangular mesh to target triangular mesh.
-    
+    Calculate conservative weights from a source to a target triangular mesh.
+
+    Every *source* triangle is subdivided into 4**k_subdivide children of equal
+    area; each child centroid is located in the target triangulation and deposits
+    its child area there. Every retained child therefore carries exactly its share
+    of the source area, so the remapped integral equals the source integral (see
+    ``apply_tri2tri_weights`` for the two normalizations). Children whose centroid
+    lies outside the target mesh are dropped.
+
     Parameters
     ----------
     nodes_src : (2, Nsrc) array
     elem_src  : (3, Msrc) array
     nodes_tgt : (2, Ntgt) array
     elem_tgt  : (3, Mtgt) array
+        Target triangulation; must be valid (non-overlapping, non-degenerate).
     k_subdivide : int
-        Number of subdivisions for each target triangle
+        Subdivision depth of each source triangle.
     n_processes : int, optional
-        Number of processes for parallelization
-        
+        Number of processes for the subdivision. Defaults to CPU count.
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        For non-constant reconstructions every tuple also stores the child
+        centroid (x, y).
+
     Returns
     -------
     weights : list of tuples
-        Each tuple contains (target_element_index, source_element_index, weight)
+        (target_element_index, source_element_index, child_area), or
+        (target_element_index, source_element_index, child_area, x, y)
     target_areas : array
         Area of each target element
     """
-    # Precompute source triangles and their values
     source_triangles = [nodes_src[:, tri].T for tri in elem_src.T]
-    
-    # Precompute target triangles and their areas
-    target_triangles = [nodes_tgt[:, tri].T for tri in elem_tgt.T]
-    target_areas = np.array([triangle_area(tri) for tri in target_triangles])
-    
-    # Prepare arguments for parallel processing
-    target_args = [(e_idx, tri_vertices, source_triangles, k_subdivide, target_areas[e_idx]) 
-                  for e_idx, tri_vertices in enumerate(target_triangles)]
-    
-    # Determine number of processes
+    source_areas = np.array([triangle_area(tri) for tri in source_triangles])
+    target_areas = np.array([triangle_area(nodes_tgt[:, tri].T) for tri in elem_tgt.T])
+    finder = Triangulation(nodes_tgt[0], nodes_tgt[1], np.asarray(elem_tgt).T).get_trifinder()
+
+    args = [(s_idx, tri, k_subdivide) for s_idx, tri in enumerate(source_triangles)]
     if n_processes is None:
         n_processes = cpu_count()
-    n_processes = min(n_processes, len(target_args))
-    
-    # Process target elements in parallel
-    weights = []
+    n_processes = min(n_processes, len(args))
     if n_processes > 1:
         with Pool(processes=n_processes) as pool:
-            results = pool.map(_process_target_element_weights, target_args)
+            results = pool.map(_source_children, args)
     else:
-        # Serial processing
-        results = map(_process_target_element_weights, target_args)
-    
-    # Combine results
-    for result in results:
-        weights.extend(result)
-    
-    return weights, target_areas
+        results = map(_source_children, args)
 
-def _process_target_element_weights(args):
-    """Process a single target element to calculate interpolation weights."""
-    e_idx, tri_vertices, source_triangles, k_subdivide, target_area = args
-    element_weights = []
-    
-    # Subdivide target triangle into smaller centroids
-    centroids = subdivide_triangle_iterative(tri_vertices, k_subdivide)
-    sub_area = target_area / len(centroids)
-    
-    for c in centroids:
-        # Find which source triangle contains this centroid
-        for src_idx, src_tri in enumerate(source_triangles):
-            if point_in_triangle(c, src_tri):
-                element_weights.append((e_idx, src_idx, sub_area))
-                break
-    
-    return element_weights
+    store_points = reconstruction != 'constant'
+    weights = []
+    for s_idx, centroids in results:
+        sub_area = source_areas[s_idx] / len(centroids)
+        tgt = finder(centroids[:, 0], centroids[:, 1])
+        for t_idx, (x, y) in zip(tgt, centroids):
+            if t_idx < 0:
+                continue
+            if store_points:
+                weights.append((int(t_idx), s_idx, sub_area, x, y))
+            else:
+                weights.append((int(t_idx), s_idx, sub_area))
+    return weights, target_areas
 
 # --------------------------------
 # Interpolation function for triangle-to-triangle
 # --------------------------------
 
-def apply_tri2tri_weights(weights, source_values, target_areas, n_processes=None):
+def apply_tri2tri_weights(weights, source_values, target_areas, n_processes=None, *,
+                          reconstruction='constant', nodes_src=None, elem_src=None,
+                          normalization='sampled'):
     """
     Apply precomputed interpolation weights to interpolate field values.
-    
+
     Parameters
     ----------
     weights : list of tuples
         Precomputed weights from calculate_tri2tri_weights
     source_values : array
-        Values for each source element
+        Average value of each source element
     target_areas : array
         Area of each target element
     n_processes : int, optional
-        Number of processes for parallelization
-        
+        Number of processes for parallelization (constant reconstruction only)
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        Mean-preserving reconstruction evaluated at the child centroids; needs
+        ``nodes_src``, ``elem_src`` and weights computed with the same setting.
+    normalization : {'sampled', 'physical'}, optional
+        'sampled' (default): divide by the sampled area W_t of each target
+        element; constants are reproduced exactly, sum(q * W) equals the source
+        integral, and unsampled targets are NaN. 'physical': divide by the target
+        element area; sum(q * target_areas) equals the source integral exactly.
+
     Returns
     -------
     field_tgt : array
         Interpolated values for target elements
     """
+    if normalization not in ('sampled', 'physical'):
+        raise ValueError("normalization must be 'sampled' or 'physical'")
     n_target = len(target_areas)
+    source_values = np.asarray(source_values, dtype=float)
     field_tgt = np.zeros(n_target)
     area_covered = np.zeros(n_target)
-    
-    # Process weights in parallel
-    if n_processes is None:
-        n_processes = cpu_count()
-    n_processes = min(n_processes, len(weights))
-    
-    if n_processes > 1:
-        # Split weights into chunks for parallel processing
-        chunk_size = len(weights) // n_processes + 1
-        weight_chunks = [weights[i:i+chunk_size] for i in range(0, len(weights), chunk_size)]
-        
-        with Pool(processes=n_processes) as pool:
-            results = pool.map(partial(_process_tri2tri_weights_chunk, 
-                                     source_values=source_values, 
-                                     n_target=n_target), 
-                             weight_chunks)
+    if reconstruction != 'constant':
+        if len(weights):
+            w = np.asarray(weights, dtype=float)
+            q = sample_values(w, source_values, reconstruction, nodes_src, elem_src,
+                              parent_column=1, has_points=w.shape[1] == 5)
+            t = w[:, 0].astype(int)
+            np.add.at(field_tgt, t, w[:, 2] * q)
+            np.add.at(area_covered, t, w[:, 2])
     else:
-        # Serial processing
-        results = [_process_tri2tri_weights_chunk(weights, source_values, n_target)]
-    
-    # Combine results
-    for result in results:
-        field_tgt_chunk, area_chunk = result
-        field_tgt += field_tgt_chunk
-        area_covered += area_chunk
-    
-    # Normalize by area covered
+        if n_processes is None:
+            n_processes = cpu_count()
+        n_processes = max(1, min(n_processes, len(weights)))
+        if n_processes > 1:
+            chunk_size = len(weights) // n_processes + 1
+            weight_chunks = [weights[i:i + chunk_size] for i in range(0, len(weights), chunk_size)]
+            with Pool(processes=n_processes) as pool:
+                results = pool.map(partial(_process_tri2tri_weights_chunk,
+                                           source_values=source_values, n_target=n_target),
+                                   weight_chunks)
+        else:
+            results = [_process_tri2tri_weights_chunk(weights, source_values, n_target)]
+        for field_tgt_chunk, area_chunk in results:
+            field_tgt += field_tgt_chunk
+            area_covered += area_chunk
+
+    if normalization == 'physical':
+        return field_tgt / np.asarray(target_areas, dtype=float)
     mask = area_covered > 0
     field_tgt[mask] /= area_covered[mask]
     field_tgt[~mask] = np.nan
-    
     return field_tgt
 
 def _process_tri2tri_weights_chunk(weight_chunk, source_values, n_target):
     """Process a chunk of weights to calculate target field contributions."""
     field_tgt_chunk = np.zeros(n_target)
     area_chunk = np.zeros(n_target)
-    
-    for tgt_idx, src_idx, weight in weight_chunk:
+
+    for entry in weight_chunk:
+        tgt_idx, src_idx, weight = entry[0], entry[1], entry[2]
         field_tgt_chunk[tgt_idx] += source_values[src_idx] * weight
         area_chunk[tgt_idx] += weight
-    
+
     return field_tgt_chunk, area_chunk
 
 # --------------------------------
@@ -228,38 +241,48 @@ def _process_tri2tri_weights_chunk(weight_chunk, source_values, n_target):
 
 def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
                                 nodes_tgt, elem_tgt,
-                                k_subdivide=3, n_processes=None):
+                                k_subdivide=3, n_processes=None, *,
+                                reconstruction='constant', normalization='sampled',
+                                elem_values=None):
     """
     Conservative interpolation from source triangular mesh to target triangular mesh.
-    
+
     Parameters
     ----------
     nodes_src : (2, Nsrc) array
     elem_src  : (3, Msrc) array
     field_src : (Nsrc,) array
+        Nodal values; element averages are the mean of the three nodal values.
     nodes_tgt : (2, Ntgt) array
     elem_tgt  : (3, Mtgt) array
     k_subdivide : int
-        Number of subdivisions for each target triangle
+        Subdivision depth of each source triangle
     n_processes : int, optional
         Number of processes for parallelization
-        
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        Sub-element reconstruction of the source field.
+    normalization : {'sampled', 'physical'}, optional
+        See ``apply_tri2tri_weights``.
+    elem_values : (Msrc,) array, optional
+        Element averages to remap instead of the mean of ``field_src``.
+
     Returns
     -------
     field_tgt : (Mtgt,) array of interpolated values per target triangle
     """
-    # Precompute source element values
-    source_values = np.array([field_src[tri].mean() for tri in elem_src.T])
-    
-    # Calculate weights
+    if elem_values is None:
+        source_values = np.array([field_src[tri].mean() for tri in elem_src.T])
+    else:
+        source_values = np.asarray(elem_values, dtype=float)
+
     weights, target_areas = calculate_tri2tri_weights(
-        nodes_src, elem_src, nodes_tgt, elem_tgt, k_subdivide, n_processes)
-    
-    # Apply weights
-    field_tgt = apply_tri2tri_weights(
-        weights, source_values, target_areas, n_processes)
-    
-    return field_tgt
+        nodes_src, elem_src, nodes_tgt, elem_tgt, k_subdivide, n_processes,
+        reconstruction=reconstruction)
+
+    return apply_tri2tri_weights(
+        weights, source_values, target_areas, n_processes,
+        reconstruction=reconstruction, nodes_src=nodes_src, elem_src=elem_src,
+        normalization=normalization)
 
 # --------------------------------
 # Example usage

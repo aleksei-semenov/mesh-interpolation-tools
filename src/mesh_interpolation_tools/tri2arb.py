@@ -1,4 +1,5 @@
 import numpy as np
+from .reconstruction import sample_values
 import matplotlib.pyplot as plt
 import math
 from multiprocessing import Pool, cpu_count
@@ -65,8 +66,8 @@ def compute_required_subdivisions(triangle_vertices, target_cell_size, *, min_k=
 # Weight calculation function for arbitrary grid
 # ----------------------------
 
-def calculate_interpolation_weights_arb(nodes, elem, grid_x=None, grid_y=None, grid_size=100, 
-                                      elem_area=None, n_processes=None):
+def calculate_interpolation_weights_arb(nodes, elem, grid_x=None, grid_y=None, grid_size=100,
+                                   elem_area=None, n_processes=None, reconstruction='constant'):
     """
     Calculate interpolation weights from triangular mesh to arbitrary structured grid.
     
@@ -84,11 +85,15 @@ def calculate_interpolation_weights_arb(nodes, elem, grid_x=None, grid_y=None, g
         Precomputed element areas. If None, computed from nodes.
     n_processes : int, optional
         Number of processes for parallelization. Defaults to CPU count.
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        Reconstruction the weights will be applied with. For 'linear' and
+        'quadratic' every tuple also stores the child-centroid position (x, y).
         
     Returns
     -------
     weights : list of tuples
-        Each tuple contains (element_index, grid_j, grid_i, weight)
+        Each tuple contains (element_index, grid_j, grid_i, weight), or
+        (element_index, grid_j, grid_i, weight, x, y) for a non-constant reconstruction
     grid_x, grid_y : 1D arrays
         Grid axes
     area_map : 2D array
@@ -114,7 +119,8 @@ def calculate_interpolation_weights_arb(nodes, elem, grid_x=None, grid_y=None, g
     area_map = np.zeros((ny, nx), dtype=float)
     
     # Prepare arguments for parallel processing
-    element_args = [(e_idx, tri_idx, node_coords, elem_area, grid_x, grid_y, nx, ny, target_cell_size) 
+    store_points = reconstruction != 'constant'
+    element_args = [(e_idx, tri_idx, node_coords, elem_area, grid_x, grid_y, nx, ny, target_cell_size, store_points)
                     for e_idx, tri_idx in enumerate(elem_conn)]
     
     # Determine number of processes
@@ -133,16 +139,16 @@ def calculate_interpolation_weights_arb(nodes, elem, grid_x=None, grid_y=None, g
     
     # Combine results
     for result in results:
-        for e_idx, j, i, weight in result:
-            weights.append((e_idx, j, i, weight))
-            area_map[j, i] += weight
+        for entry in result:
+            weights.append(entry)
+            area_map[entry[1], entry[2]] += entry[3]
     
     return weights, grid_x, grid_y, area_map
 
 
 def _process_element_weights(args):
     """Process a single element to calculate interpolation weights."""
-    e_idx, tri_idx, node_coords, elem_area, grid_x, grid_y, nx, ny, target_cell_size = args
+    e_idx, tri_idx, node_coords, elem_area, grid_x, grid_y, nx, ny, target_cell_size, store_points = args
     tri_vertices = node_coords[tri_idx]
     A = elem_area[e_idx]
     
@@ -155,7 +161,10 @@ def _process_element_weights(args):
         i = np.searchsorted(grid_x, x, side='right') - 1
         j = np.searchsorted(grid_y, y, side='right') - 1
         if 0 <= i < nx and 0 <= j < ny:
-            element_weights.append((e_idx, j, i, sub_area))
+            if store_points:
+                element_weights.append((e_idx, j, i, sub_area, x, y))
+            else:
+                element_weights.append((e_idx, j, i, sub_area))
             
     return element_weights
 
@@ -164,7 +173,9 @@ def _process_element_weights(args):
 # Interpolation function for arbitrary grid
 # ----------------------------
 
-def apply_interpolation_weights_arb(weights, area_map, elem_conn, field_at_nodes, n_processes=None):
+def apply_interpolation_weights_arb(weights, area_map, elem_conn, field_at_nodes, n_processes=None, *,
+                                    reconstruction='constant', nodes=None, elem_values=None,
+                                    normalization='sampled', grid_x=None, grid_y=None):
     """
     Apply precomputed interpolation weights to interpolate field values.
     
@@ -180,6 +191,21 @@ def apply_interpolation_weights_arb(weights, area_map, elem_conn, field_at_nodes
         Scalar values per node.
     n_processes : int, optional
         Number of processes for parallelization. Defaults to CPU count.
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        Mean-preserving reconstruction evaluated at the child centroids (see
+        ``mesh_interpolation_tools.reconstruction``). Non-constant orders need
+        weights computed with the same ``reconstruction`` and ``nodes``.
+    nodes : (2, nod_n) array, optional
+        Source node coordinates; required for a non-constant reconstruction.
+    elem_values : (elem_n,) array, optional
+        Element averages to remap instead of the mean of ``field_at_nodes``.
+    normalization : {'sampled', 'physical'}, optional
+        'sampled' (default) divides by the sampled area ``area_map``: constants are
+        reproduced in every sampled cell and sum(q * area_map) equals the source
+        integral. 'physical' divides by the geometric cell area (needs ``grid_x``,
+        ``grid_y``): sum(q * cell_area) equals the source integral exactly.
+    grid_x, grid_y : 1D arrays, optional
+        Cell boundaries; required for ``normalization='physical'``.
         
     Returns
     -------
@@ -190,7 +216,15 @@ def apply_interpolation_weights_arb(weights, area_map, elem_conn, field_at_nodes
     heatmap = np.zeros((ny, nx), dtype=float)
     
     # Precompute element values
-    elem_values = np.array([field_at_nodes[tri].mean() for tri in elem_conn], dtype=float)
+    if elem_values is None:
+        elem_values = np.array([field_at_nodes[tri].mean() for tri in elem_conn], dtype=float)
+    else:
+        elem_values = np.asarray(elem_values, dtype=float)
+    if normalization not in ('sampled', 'physical'):
+        raise ValueError("normalization must be 'sampled' or 'physical'")
+    if reconstruction != 'constant' or normalization != 'sampled':
+        return _apply_general(weights, area_map, elem_conn, elem_values, reconstruction,
+                              nodes, normalization, grid_x, grid_y)
     
     # Determine number of processes
     if n_processes is None:
@@ -220,6 +254,26 @@ def apply_interpolation_weights_arb(weights, area_map, elem_conn, field_at_nodes
     return heatmap
 
 
+
+def _apply_general(weights, area_map, elem_conn, elem_values, reconstruction, nodes,
+                   normalization, grid_x, grid_y):
+    """Vectorized application for non-constant reconstructions and/or physical normalization."""
+    ny, nx = area_map.shape
+    heatmap = np.zeros((ny, nx), dtype=float)
+    if len(weights):
+        w = np.asarray(weights, dtype=float)
+        q = sample_values(w, elem_values, reconstruction, nodes,
+                          None if nodes is None else np.asarray(elem_conn).T,
+                          has_points=w.shape[1] == 6)
+        np.add.at(heatmap, (w[:, 1].astype(int), w[:, 2].astype(int)), w[:, 3] * q)
+    if normalization == 'physical':
+        if grid_x is None or grid_y is None:
+            raise ValueError("normalization='physical' needs grid_x and grid_y")
+        return heatmap / np.outer(np.diff(grid_y), np.diff(grid_x))
+    mask = area_map > 0
+    heatmap[mask] /= area_map[mask]
+    return heatmap
+
 def _process_weights_chunk_arb(weight_chunk, elem_values, grid_shape):
     """Process a chunk of weights to calculate heatmap contributions."""
     chunk_heatmap = np.zeros(grid_shape)
@@ -233,9 +287,9 @@ def _process_weights_chunk_arb(weight_chunk, elem_values, grid_shape):
 # Combined function for backward compatibility
 # ----------------------------
 
-def tri2arb(nodes, elem, field_at_nodes,
-            grid_x=None, grid_y=None, grid_size=100,
-            elem_area=None, n_processes=None):
+def tri2arb(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
+            grid_size=100, elem_area=None, n_processes=None, *,
+            reconstruction='constant', normalization='sampled', elem_values=None):
     """
     Conservative interpolation from triangular mesh to (possibly non-uniform) structured grid.
 
@@ -254,18 +308,27 @@ def tri2arb(nodes, elem, field_at_nodes,
     n_processes : int, optional
         Number of processes for parallelization.
 
+    reconstruction : {'constant', 'linear', 'quadratic'}, optional
+        Sub-element reconstruction of the source field (default 'constant': each
+        child carries the element average). See ``mesh_interpolation_tools.reconstruction``.
+    normalization : {'sampled', 'physical'}, optional
+        Divide deposits by the sampled area (default) or by the geometric cell area.
+    elem_values : (elem_n,) array, optional
+        Element averages to remap instead of the mean of ``field_at_nodes``.
+
     Returns
     -------
     grid_x, grid_y, heatmap
     """
-    # Calculate weights
     weights, grid_x, grid_y, area_map = calculate_interpolation_weights_arb(
-        nodes, elem, grid_x, grid_y, grid_size, elem_area, n_processes)
-    
-    # Apply weights
+        nodes, elem, grid_x, grid_y, grid_size, elem_area, n_processes,
+        reconstruction=reconstruction)
+
     heatmap = apply_interpolation_weights_arb(
-        weights, area_map, elem.T, field_at_nodes, n_processes)
-    
+        weights, area_map, elem.T, field_at_nodes, n_processes,
+        reconstruction=reconstruction, nodes=nodes, elem_values=elem_values,
+        normalization=normalization, grid_x=grid_x, grid_y=grid_y)
+
     return grid_x, grid_y, heatmap
 
 

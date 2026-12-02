@@ -98,6 +98,30 @@ from mesh_interpolation_tools.tri2tri import conservative_interp_tri2tri
 field_tgt = conservative_interp_tri2tri(nodes, elem, field, nodes, elem)
 ```
 
+`tri2tri` subdivides the *source* triangles and locates every child centroid in
+the target triangulation, so the source integral is transferred exactly.
+
+---
+
+### Options: reconstruction and normalization
+
+The planar functions (`tri2reg`, `tri2arb`, `conservative_interp_tri2tri`) accept
+
+* `reconstruction='constant' | 'linear' | 'quadratic'`: the value each child
+  centroid carries. `'constant'` (default) is the element average. `'linear'`
+  and `'quadratic'` are mean-preserving least-squares reconstructions from
+  neighbouring element averages (see `mesh_interpolation_tools.reconstruction`).
+  All three conserve the integral exactly.
+* `normalization='sampled' | 'physical'`: divide each target cell by its sampled
+  area (default; constants are reproduced exactly) or by its geometric area (the
+  physical integral is conserved exactly).
+* `elem_values=...`: remap given element averages instead of node values.
+
+```python
+grid_x, grid_y, heatmap = tri2reg(nodes, elem, field, grid_x, grid_y,
+                                  reconstruction='linear', normalization='physical')
+```
+
 ---
 
 ### 4. Spherical triangular mesh → HEALPix
