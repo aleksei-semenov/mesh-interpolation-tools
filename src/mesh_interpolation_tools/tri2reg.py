@@ -1,5 +1,6 @@
 import numpy as np
-from .reconstruction import sample_values
+from .reconstruction import element_values_from_nodes, sample_values
+from .weights import grid_weights
 import matplotlib.pyplot as plt
 import math
 from multiprocessing import Pool, cpu_count
@@ -303,7 +304,8 @@ def tri2reg(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
     elem_area : (elem_n,) array, optional
         Precomputed element areas. If None, computed from nodes.
     n_processes : int, optional
-        Number of processes for parallelization. Defaults to CPU count.
+        Accepted for compatibility. The weights are computed by the vectorised sparse
+        core (``mesh_interpolation_tools.weights``), which currently runs serially.
     reconstruction : {'constant', 'linear', 'quadratic'}, optional
         Sub-element reconstruction of the source field (default 'constant': each
         child carries the element average). See ``mesh_interpolation_tools.reconstruction``.
@@ -316,14 +318,21 @@ def tri2reg(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
     -------
     grid_x, grid_y, heatmap
     """
-    weights, grid_x, grid_y, area_map = calculate_interpolation_weights(
-        nodes, elem, grid_x, grid_y, grid_size, elem_area, n_processes,
-        reconstruction=reconstruction)
+    node_coords = np.asarray(nodes, dtype=float).T
+    if grid_x is None:
+        grid_x = np.linspace(node_coords[:, 0].min(), node_coords[:, 0].max(), grid_size)
+    if grid_y is None:
+        grid_y = np.linspace(node_coords[:, 1].min(), node_coords[:, 1].max(), grid_size)
+    grid_x, _ = _prepare_axis(grid_x, "grid_x")
+    grid_y, _ = _prepare_axis(grid_y, "grid_y")
+    if elem_values is None:
+        elem_values = element_values_from_nodes(field_at_nodes, elem)
 
-    heatmap = apply_interpolation_weights(
-        weights, area_map, elem.T, field_at_nodes, n_processes,
-        reconstruction=reconstruction, nodes=nodes, elem_values=elem_values,
-        normalization=normalization, grid_x=grid_x, grid_y=grid_y)
+    # sparse, vectorised weights (weights.py); same result as the list-based
+    # calculate/apply functions above, at a fraction of the time and memory
+    weights = grid_weights(nodes, elem, grid_x, grid_y, elem_area=elem_area,
+                           reconstruction=reconstruction)
+    heatmap = weights.apply(elem_values, normalization=normalization, empty=0.0)
 
     return grid_x, grid_y, heatmap
 

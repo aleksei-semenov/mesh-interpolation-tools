@@ -48,6 +48,17 @@ def element_values_from_nodes(field_at_nodes, elem):
     return np.asarray(field_at_nodes, float)[np.asarray(elem)].mean(axis=0)
 
 
+def parent_geometry(triangles):
+    """Centroids (M, 2) and second-moment (covariance) matrices (M, 2, 2) of triangles (M, 3, 2).
+
+    Shared by the reconstruction and by the sparse weights (``weights.py``), so that
+    both use bit-identical values.
+    """
+    cc = triangles.mean(axis=1)
+    d = triangles - cc[:, None, :]
+    return cc, np.einsum('mni,mnj->mij', d, d) / 12      # uniform-triangle covariance
+
+
 def _check(order):
     if order not in RECONSTRUCTIONS:
         raise ValueError(f"reconstruction must be one of {RECONSTRUCTIONS}, got {order!r}")
@@ -68,9 +79,7 @@ def reconstruct(nodes, elem, elem_values, order='constant'):
     tri = np.asarray(elem).T
     values = np.asarray(elem_values, float)
     ts = pts[tri]                                  # (M, 3, 2)
-    cc = ts.mean(axis=1)
-    d = ts - cc[:, None, :]
-    cv = np.einsum('mni,mnj->mij', d, d) / 12      # uniform-triangle covariance
+    cc, cv = parent_geometry(ts)
     n = len(tri)
     coef = np.zeros((n, 5))
     if order == 'constant':

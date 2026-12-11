@@ -1,6 +1,7 @@
 import numpy as np
 from matplotlib.tri import Triangulation
-from .reconstruction import sample_values
+from .reconstruction import element_values_from_nodes, sample_values
+from .weights import triangle_weights
 import matplotlib.pyplot as plt
 import math
 from scipy.spatial import Delaunay
@@ -258,7 +259,8 @@ def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
     k_subdivide : int
         Subdivision depth of each source triangle
     n_processes : int, optional
-        Number of processes for parallelization
+        Accepted for compatibility. The weights are computed by the vectorised sparse
+        core (``mesh_interpolation_tools.weights``), which currently runs serially.
     reconstruction : {'constant', 'linear', 'quadratic'}, optional
         Sub-element reconstruction of the source field.
     normalization : {'sampled', 'physical'}, optional
@@ -271,18 +273,15 @@ def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
     field_tgt : (Mtgt,) array of interpolated values per target triangle
     """
     if elem_values is None:
-        source_values = np.array([field_src[tri].mean() for tri in elem_src.T])
+        source_values = element_values_from_nodes(field_src, elem_src)
     else:
         source_values = np.asarray(elem_values, dtype=float)
 
-    weights, target_areas = calculate_tri2tri_weights(
-        nodes_src, elem_src, nodes_tgt, elem_tgt, k_subdivide, n_processes,
-        reconstruction=reconstruction)
-
-    return apply_tri2tri_weights(
-        weights, source_values, target_areas, n_processes,
-        reconstruction=reconstruction, nodes_src=nodes_src, elem_src=elem_src,
-        normalization=normalization)
+    # sparse, vectorised weights (weights.py); same result as
+    # calculate_tri2tri_weights + apply_tri2tri_weights
+    weights = triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, k=k_subdivide,
+                               reconstruction=reconstruction)
+    return weights.apply(source_values, normalization=normalization, empty=np.nan)
 
 # --------------------------------
 # Example usage

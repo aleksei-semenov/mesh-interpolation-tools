@@ -20,13 +20,13 @@ All methods conserve integrals of the interpolated field.
 
 Install directly from GitHub:
 
-```bash
+```powershell
 pip install "git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"
 ```
 
 Optional extras:
 
-```bash
+```powershell
 pip install "mesh-interpolation-tools[healpix] @ git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"  # HEALPix (healpy)
 pip install "mesh-interpolation-tools[jax] @ git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"      # + JAX version
 ```
@@ -36,7 +36,7 @@ pip install "mesh-interpolation-tools[jax] @ git+https://github.com/aleksei-seme
 
 For development (editable install):
 
-```bash
+```powershell
 git clone https://github.com/aleksei-semenov/mesh_interpolation_tools.git
 cd mesh_interpolation_tools
 pip install -e ".[dev]"
@@ -44,7 +44,7 @@ pip install -e ".[dev]"
 
 ### Building and publishing
 
-```bash
+```powershell
 python -m build          # creates dist/*.whl and dist/*.tar.gz
 twine check dist/*
 twine upload --repository testpypi dist/*   # try TestPyPI first
@@ -124,6 +124,29 @@ grid_x, grid_y, heatmap = tri2reg(nodes, elem, field, grid_x, grid_y,
 
 ---
 
+### Weights: compute once, apply to many fields
+
+The functions above build their weights with a vectorised core that stores them as
+a sparse matrix (`mesh_interpolation_tools.weights`). Use it directly when the same
+mesh pair is remapped repeatedly, e.g. for many time steps:
+
+```python
+from mesh_interpolation_tools import grid_weights, triangle_weights
+
+w = grid_weights(nodes, elem, grid_x, grid_y)            # automatic depth k per triangle
+# w = grid_weights(nodes, elem, grid_x, grid_y, k=5)     # or a fixed depth
+q = w.apply(elem_values)                                 # (ny, nx); elem_values: (M,) or (M, n_fields)
+q_phys = w.apply(elem_values, normalization='physical')
+w_tri = triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, k=3, reconstruction='quadratic')
+```
+
+Memory grows with the number of (target cell, source triangle) pairs, not with the
+number of children: a 128 × 128 lattice (32 768 triangles) at k = 5, i.e. 33.5 million
+children, gives a 1.5 MB weight matrix and needs about 200 MB while it is built
+(the children are processed in chunks).
+
+---
+
 ### 4. Spherical triangular mesh → HEALPix
 
 ```python
@@ -145,7 +168,7 @@ Interactive Jupyter notebooks are available in the [`examples/`](./examples) fol
 
 To run:
 
-```bash
+```powershell
 cd examples
 jupyter notebook
 ```
@@ -156,6 +179,6 @@ jupyter notebook
 
 Smoke tests are in the `tests/` folder. To run:
 
-```bash
+```powershell
 pytest
 ```

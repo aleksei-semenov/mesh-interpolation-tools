@@ -5,6 +5,7 @@ from importlib.metadata import PackageNotFoundError, version as _version
 from .tri2reg import tri2reg
 from .tri2arb import tri2arb
 from .tri2tri import conservative_interp_tri2tri
+from .weights import Weights, grid_weights, triangle_weights
 
 try:
     __version__ = _version("mesh-interpolation-tools")
@@ -15,6 +16,9 @@ __all__ = [
     "tri2reg",
     "tri2arb",
     "conservative_interp_tri2tri",
+    "Weights",
+    "grid_weights",
+    "triangle_weights",
     "conservative_interp_spherical_tri2healpix",
     "__version__",
 ]
