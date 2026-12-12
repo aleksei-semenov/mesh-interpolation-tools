@@ -244,7 +244,7 @@ def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
                                 nodes_tgt, elem_tgt,
                                 k_subdivide=3, n_processes=None, *,
                                 reconstruction='constant', normalization='sampled',
-                                elem_values=None):
+                                elem_values=None, executor='thread'):
     """
     Conservative interpolation from source triangular mesh to target triangular mesh.
 
@@ -259,8 +259,12 @@ def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
     k_subdivide : int
         Subdivision depth of each source triangle
     n_processes : int, optional
-        Accepted for compatibility. The weights are computed by the vectorised sparse
-        core (``mesh_interpolation_tools.weights``), which currently runs serially.
+        Workers of the vectorised sparse core (``mesh_interpolation_tools.weights``):
+        None or 1 serial (default), -1 all logical CPUs, n > 1 that many. The weights
+        are bit-identical for every value.
+    executor : {'thread', 'process'}, optional
+        Thread pool (default) or process pool for the weights; 'process' is not limited
+        by the GIL but needs an ``if __name__ == "__main__":`` guard on Windows/macOS.
     reconstruction : {'constant', 'linear', 'quadratic'}, optional
         Sub-element reconstruction of the source field.
     normalization : {'sampled', 'physical'}, optional
@@ -280,7 +284,8 @@ def conservative_interp_tri2tri(nodes_src, elem_src, field_src,
     # sparse, vectorised weights (weights.py); same result as
     # calculate_tri2tri_weights + apply_tri2tri_weights
     weights = triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, k=k_subdivide,
-                               reconstruction=reconstruction)
+                               reconstruction=reconstruction, workers=n_processes,
+                               executor=executor)
     return weights.apply(source_values, normalization=normalization, empty=np.nan)
 
 # --------------------------------

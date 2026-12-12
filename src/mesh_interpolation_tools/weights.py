@@ -18,23 +18,52 @@ the module also stores "moment" matrices M^m[j, i] = sum over the children of i 
 dy^2 - C_yy) relative to the parent centroid and second moment C. The deposit of a
 reconstructed field then needs only sparse products, and it is identical to evaluating
 the reconstruction at every child centroid, including the per-parent mean correction.
+Because the least-squares coefficients are linear in the field (c_m = G_m v, see
+``reconstruction.reconstruction_operator``), ``Weights.operator`` folds everything into
+one sparse remapping matrix R; every field then costs one sparse product.
 
 The results equal those of the list-based ``calculate_interpolation_weights`` /
 ``calculate_tri2tri_weights`` (tests in ``tests/test_weights.py``), at a small
 fraction of the time and memory.
+
+Parallel execution (``workers``, ``executor``): the source triangles are split into
+contiguous patches of about equal sample count, processed by a thread or process pool.
+Every entry B[j, i] belongs to one source triangle i, whose children are always
+reduced together, so the patches are joined by concatenation and the matrices are
+bit-identical for any number of workers. The heavy NumPy operations (sorting,
+searching, element-wise arithmetic) release the GIL, so threads run them concurrently;
+the peak memory grows by about one chunk per worker. Applying the weights is one sparse
+product of a few milliseconds, limited by memory bandwidth; it is not threaded (row
+blocks in threads gained at most 1.7x in our measurements and were slower for single
+fields). Many fields are remapped at once by passing an (M, F) array.
 """
 import math
-from dataclasses import dataclass
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 import numpy as np
 import scipy.sparse as sp
 
-from .reconstruction import RECONSTRUCTIONS, parent_geometry, reconstruct
+from .reconstruction import RECONSTRUCTIONS, parent_geometry, reconstruction_operator
 
 MAX_K = 6
 EPS = 1e-12
-CHUNK_SAMPLES = 2_000_000
+CHUNK_SAMPLES = 250_000                 # children per chunk (cache-sized: faster and smaller than 2 M)
 N_MOMENTS = {'constant': 0, 'linear': 2, 'quadratic': 5}
+EXECUTORS = ('thread', 'process')
+
+
+def resolve_workers(workers):
+    """Number of workers: None or 1 is serial, -1 all logical CPUs, n > 1 gives n."""
+    if workers is None:
+        return 1
+    workers = int(workers)
+    if workers == -1:
+        return os.cpu_count() or 1
+    if workers < 1:
+        raise ValueError('workers must be None, -1 or a positive integer')
+    return workers
 
 
 # ---------------------------------------------------------------- geometry
@@ -90,6 +119,8 @@ class Weights:
     retained_samples: children of each source triangle that fall inside the target
     nodes, elem     : the source mesh (package convention (2, N), (3, M)), for the reconstruction
     reconstruction  : 'constant', 'linear' or 'quadratic'
+
+    ``operator()`` gives the remapping matrix R with S = R q (built once, cached).
     """
     matrix: sp.csr_matrix
     moments: tuple
@@ -101,6 +132,7 @@ class Weights:
     nodes: np.ndarray
     elem: np.ndarray
     reconstruction: str = 'constant'
+    _operator: object = field(default=None, repr=False, compare=False)
 
     @property
     def sampled_area(self):
@@ -118,25 +150,32 @@ class Weights:
         return sum(m.data.nbytes + m.indices.nbytes + m.indptr.nbytes
                    for m in (self.matrix,) + tuple(self.moments))
 
+    def operator(self):
+        """Remapping matrix R (n_target, n_source) with deposits S = R q, built once.
+
+        'constant': R = B. Otherwise, with the reconstruction operators G_m and the
+        moment matrices M^m,
+            R = B + sum_m (M^m - B diag(colsum M^m / colsum B)) G_m,
+        where the diagonal term is the per-parent mean correction over the retained
+        children (0 for parents without retained children).
+        """
+        if self._operator is None:
+            if self.reconstruction == 'constant':
+                self._operator = self.matrix
+            else:
+                G = reconstruction_operator(self.nodes, self.elem, self.reconstruction)
+                colsum_b = np.asarray(self.matrix.sum(axis=0)).ravel()
+                inv_b = np.divide(1.0, colsum_b, out=np.zeros_like(colsum_b), where=colsum_b > 0)
+                R = self.matrix.copy()
+                for m, g in zip(self.moments, G):
+                    colsum_m = np.asarray(m.sum(axis=0)).ravel()
+                    R = R + (m - self.matrix @ sp.diags(colsum_m * inv_b)) @ g
+                self._operator = R.tocsr()
+        return self._operator
+
     def deposits(self, elem_values):
-        """S_j for element averages (M,) or several fields (M, F)."""
-        values = np.asarray(elem_values, float)
-        if self.reconstruction == 'constant':
-            return self.matrix @ values
-        if values.ndim == 2:
-            return np.column_stack([self.deposits(values[:, f]) for f in range(values.shape[1])])
-        rec = reconstruct(self.nodes, self.elem, values, self.reconstruction)
-        n_mom = N_MOMENTS[self.reconstruction]
-        coef = rec.coef[:, :n_mom]
-        # per-parent mean correction over the retained children (see reconstruction.sample_values)
-        colsum_b = np.asarray(self.matrix.sum(axis=0)).ravel()
-        colsum_m = np.column_stack([np.asarray(m.sum(axis=0)).ravel() for m in self.moments])
-        shift = -np.divide((coef * colsum_m).sum(axis=1), colsum_b,
-                           out=np.zeros_like(colsum_b), where=colsum_b > 0)
-        S = self.matrix @ (values + shift)
-        for m, c in zip(self.moments, coef.T):
-            S = S + m @ c
-        return S
+        """S_j for element averages (M,) or several fields (M, F): one sparse product."""
+        return self.operator() @ np.asarray(elem_values, float)
 
     def apply(self, elem_values, normalization='sampled', empty=np.nan):
         """Remapped values on the target.
@@ -159,8 +198,87 @@ class Weights:
         return q.reshape(self.target_shape + q.shape[1:])
 
 
-def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples):
-    """Build B and the moment matrices from children of V, chunk by chunk."""
+class GridLocator:
+    """Cell index iy * nx + ix of points in a rectilinear grid, -1 outside (picklable)."""
+
+    def __init__(self, gx, gy):
+        self.gx, self.gy = gx, gy
+        self.nx, self.ny = len(gx) - 1, len(gy) - 1
+
+    def __call__(self, pts):
+        ix = np.searchsorted(self.gx, pts[:, 0], side='right') - 1
+        iy = np.searchsorted(self.gy, pts[:, 1], side='right') - 1
+        ok = (ix >= 0) & (ix < self.nx) & (iy >= 0) & (iy < self.ny)
+        return np.where(ok, iy * self.nx + ix, -1)
+
+
+class TriangulationLocator:
+    """Triangle index of points in a triangulation (matplotlib TriFinder), -1 outside.
+
+    Picklable for the process executor: the TriFinder is not pickled but rebuilt.
+    """
+
+    def __init__(self, nodes, elem):
+        self.nodes, self.elem = nodes, elem
+        self._build()
+
+    def _build(self):
+        from matplotlib.tri import Triangulation
+        self._finder = Triangulation(self.nodes[0], self.nodes[1], self.elem.T).get_trifinder()
+
+    def __getstate__(self):
+        return {'nodes': self.nodes, 'elem': self.elem}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._build()
+
+    def __call__(self, pts):
+        return np.asarray(self._finder(pts[:, 0], pts[:, 1]), dtype=np.int64)
+
+
+def _patches(k, n):
+    """Split triangles 0..len(k)-1 into at most n contiguous ranges of about equal sample count."""
+    if len(k) == 0 or n <= 1:
+        return [(0, len(k))]
+    cost = np.cumsum(4.0 ** np.asarray(k))
+    inner = np.searchsorted(cost, cost[-1] * np.arange(1, n) / n) + 1
+    cuts = np.unique(np.clip(np.concatenate([[0], inner, [len(k)]]), 0, len(k)))
+    return list(zip(cuts[:-1].tolist(), cuts[1:].tolist()))
+
+
+def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples, workers=1,
+                executor='thread'):
+    """Build B and the moment matrices from the children of V, patch by patch.
+
+    The triangles are split into ``workers`` contiguous patches of about equal sample
+    count. All children of a triangle are reduced in one chunk of one patch, so B, the
+    moments and the retained counts are bit-identical for every number of workers and
+    both executors; the patches are joined by concatenation.
+    """
+    if executor not in EXECUTORS:
+        raise ValueError(f'executor must be one of {EXECUTORS}')
+    n, n_mom = len(V), N_MOMENTS[reconstruction]
+    patches = _patches(k, resolve_workers(workers))
+    args = [(V[a:b], areas[a:b], k[a:b], locate, n_target, reconstruction, chunk_samples)
+            for a, b in patches]
+    if len(patches) == 1:
+        parts = [_accumulate_patch(*args[0])]
+    else:
+        pool = ThreadPoolExecutor if executor == 'thread' else ProcessPoolExecutor
+        with pool(len(patches)) as ex:
+            futures = [ex.submit(_accumulate_patch, *arg) for arg in args]
+            parts = [f.result() for f in futures]
+    rows = np.concatenate([p[0] for p in parts])
+    cols = np.concatenate([p[1] + a for p, (a, _) in zip(parts, patches)])
+    data = np.concatenate([p[2] for p in parts])
+    retained = np.concatenate([p[3] for p in parts])
+    mats = [sp.csr_matrix((data[:, c], (rows, cols)), shape=(n_target, n)) for c in range(1 + n_mom)]
+    return mats[0], tuple(mats[1:]), retained
+
+
+def _accumulate_patch(V, areas, k, locate, n_target, reconstruction, chunk_samples):
+    """Triplets (rows, local cols, data) and retained counts of the children of V, by chunks."""
     n = len(V)
     n_mom = N_MOMENTS[reconstruction]
     if n_mom:
@@ -197,8 +315,7 @@ def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples):
     rows = np.concatenate(rows) if rows else np.empty(0, np.int64)
     cols = np.concatenate(cols) if cols else np.empty(0, np.int64)
     data = np.concatenate(data) if data else np.empty((0, 1 + n_mom))
-    mats = [sp.csr_matrix((data[:, c], (rows, cols)), shape=(n_target, n)) for c in range(1 + n_mom)]
-    return mats[0], tuple(mats[1:]), retained
+    return rows, cols, data, retained
 
 
 def _prepare(nodes, elem, elem_area, reconstruction):
@@ -211,8 +328,17 @@ def _prepare(nodes, elem, elem_area, reconstruction):
     return nodes, elem, V, areas
 
 
+PARALLEL_DOC = """
+    workers  : None or 1 serial, -1 all logical CPUs, n > 1 that many workers; the
+               result is bit-identical for every value.
+    executor : 'thread' (default; no ``if __name__ == "__main__":`` guard needed) or
+               'process' (separate processes, not limited by the GIL; scripts need the
+               guard on Windows and macOS)."""
+
+
 def grid_weights(nodes, elem, grid_x, grid_y, *, k=None, max_k=MAX_K, elem_area=None,
-                 reconstruction='constant', chunk_samples=CHUNK_SAMPLES):
+                 reconstruction='constant', chunk_samples=CHUNK_SAMPLES, workers=1,
+                 executor='thread'):
     """Sparse weights from a triangular mesh to a rectilinear grid (uniform or not).
 
     nodes (2, N), elem (3, M): source mesh. grid_x, grid_y: strictly increasing cell
@@ -226,36 +352,31 @@ def grid_weights(nodes, elem, grid_x, grid_y, *, k=None, max_k=MAX_K, elem_area=
         k = subdivision_levels(V, min(np.diff(gx).min(), np.diff(gy).min()), max_k=max_k)
     else:
         k = np.full(len(V), int(k))
-
-    def locate(pts):
-        ix = np.searchsorted(gx, pts[:, 0], side='right') - 1
-        iy = np.searchsorted(gy, pts[:, 1], side='right') - 1
-        ok = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
-        return np.where(ok, iy * nx + ix, -1)
-
-    B, moments, retained = _accumulate(V, areas, k, locate, nx * ny, reconstruction, chunk_samples)
+    B, moments, retained = _accumulate(V, areas, k, GridLocator(gx, gy), nx * ny, reconstruction,
+                                       chunk_samples, workers, executor)
     return Weights(B, moments, np.outer(np.diff(gy), np.diff(gx)).ravel(), (ny, nx), areas, k,
                    retained, nodes, elem, reconstruction)
 
 
 def triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, *, k=3, elem_area=None,
-                     reconstruction='constant', chunk_samples=CHUNK_SAMPLES):
+                     reconstruction='constant', chunk_samples=CHUNK_SAMPLES, workers=1,
+                     executor='thread'):
     """Sparse weights from a triangular source mesh to a triangular target mesh.
 
     Every source triangle is subdivided k times; each child centroid is located in the
     target triangulation (matplotlib TriFinder), as in ``calculate_tri2tri_weights``.
     """
-    from matplotlib.tri import Triangulation
     nodes, elem, V, areas = _prepare(nodes_src, elem_src, elem_area, reconstruction)
     nodes_tgt = np.asarray(nodes_tgt, float)
     elem_tgt = np.asarray(elem_tgt)
-    finder = Triangulation(nodes_tgt[0], nodes_tgt[1], elem_tgt.T).get_trifinder()
-
-    def locate(pts):
-        return np.asarray(finder(pts[:, 0], pts[:, 1]), dtype=np.int64)
-
     n_t = elem_tgt.shape[1]
-    B, moments, retained = _accumulate(V, areas, np.full(len(V), int(k)), locate, n_t,
-                                       reconstruction, chunk_samples)
-    return Weights(B, moments, triangle_areas(nodes_tgt.T[elem_tgt.T]), (n_t,), areas,
-                   np.full(len(V), int(k)), retained, nodes, elem, reconstruction)
+    k = np.full(len(V), int(k))
+    B, moments, retained = _accumulate(V, areas, k, TriangulationLocator(nodes_tgt, elem_tgt), n_t,
+                                       reconstruction, chunk_samples, workers, executor)
+    return Weights(B, moments, triangle_areas(nodes_tgt.T[elem_tgt.T]), (n_t,), areas, k,
+                   retained, nodes, elem, reconstruction)
+
+
+for _f in (grid_weights, triangle_weights):
+    if _f.__doc__:                                   # None under python -OO
+        _f.__doc__ += PARALLEL_DOC

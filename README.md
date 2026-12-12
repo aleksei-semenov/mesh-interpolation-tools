@@ -142,8 +142,37 @@ w_tri = triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, k=3, reconstr
 
 Memory grows with the number of (target cell, source triangle) pairs, not with the
 number of children: a 128 × 128 lattice (32 768 triangles) at k = 5, i.e. 33.5 million
-children, gives a 1.5 MB weight matrix and needs about 200 MB while it is built
-(the children are processed in chunks).
+children, gives a 1.5 MB weight matrix and needs about 30 MB while it is built
+(the children are processed in chunks of 250 000, `chunk_samples=`).
+
+For `'linear'` and `'quadratic'` reconstructions the least-squares fit depends only on
+the mesh, so its coefficients are a linear operator of the element values.
+`w.operator()` folds fit, sub-cell moments and mean correction into one sparse
+remapping matrix R (built once on the first `apply`, then cached); every further
+field, or a whole stack of fields, costs one sparse product `R @ elem_values`.
+
+### Parallel execution
+
+The weight construction runs in parallel with `workers=` (`n_processes=` in `tri2reg`,
+`tri2arb` and `conservative_interp_tri2tri`):
+
+```python
+w = grid_weights(nodes, elem, grid_x, grid_y, k=5, workers=4)      # 4 threads
+w = grid_weights(nodes, elem, grid_x, grid_y, k=5, workers=-1)     # all logical CPUs
+grid_x, grid_y, heatmap = tri2reg(nodes, elem, field, grid_x, grid_y, n_processes=4)
+```
+
+The source triangles are split into contiguous patches with equal numbers of children.
+Every matrix entry belongs to one source triangle, so the patches are simply
+concatenated, and **the weights are bit-identical for any number of workers**. The
+default `executor='thread'` is fast because NumPy releases the GIL in the heavy
+operations. `executor='process'` uses separate processes; it needs an
+`if __name__ == "__main__":` guard in scripts on Windows and macOS, and is slower for
+moderate meshes because each process has to start up. Each worker holds one chunk of
+children at a time. Applying the weights is a single sparse product of a few
+milliseconds, limited by memory bandwidth, so it is not threaded. Pass many fields at
+once as an (M, F) array.
+`tri2healpix` (list-based) parallelises with `multiprocessing` via `n_processes`.
 
 ---
 

@@ -104,3 +104,98 @@ def test_nonconstant_requires_points():
     w, gx, gy, am = T2R.calculate_interpolation_weights(nodes, elem, ax, ax, n_processes=1)
     with pytest.raises(ValueError):
         T2R.apply_interpolation_weights(w, am, elem.T, nodes[0], 1, reconstruction='linear', nodes=nodes)
+
+
+# ---------------------------------------------------------------- WP24: fit-once operator
+def _reconstruct_loop(nodes, elem, elem_values, order):
+    """Frozen copy of the per-element least-squares loop (before WP24), the reference."""
+    from mesh_interpolation_tools.reconstruction import parent_geometry
+    pts = np.asarray(nodes, float).T
+    tri = np.asarray(elem).T
+    values = np.asarray(elem_values, float)
+    ts = pts[tri]
+    cc, cv = parent_geometry(ts)
+    n = len(tri)
+    coef = np.zeros((n, 5))
+    area = 0.5 * np.abs((ts[:, 1, 0] - ts[:, 0, 0]) * (ts[:, 2, 1] - ts[:, 0, 1])
+                        - (ts[:, 2, 0] - ts[:, 0, 0]) * (ts[:, 1, 1] - ts[:, 0, 1]))
+    vertex = [set() for _ in range(len(pts))]
+    for i, t in enumerate(tri):
+        for v in t:
+            vertex[v].add(i)
+    neigh = [set().union(*(vertex[v] for v in t)) - {i} for i, t in enumerate(tri)]
+    dim = 2 if order == 'linear' else 5
+    for i in range(n):
+        pool = set(neigh[i])
+        frontier = set(pool)
+        for _ in range(3):
+            if len(pool) >= max(2 * dim, dim + 3):
+                break
+            frontier = set().union(*(neigh[j] for j in frontier)) - pool - {i} if frontier else set()
+            pool |= frontier
+        ids = np.array(sorted(pool), dtype=int)
+        if len(ids) < dim:
+            raise ValueError(f'{order} reconstruction: element {i} has only {len(ids)} neighbours')
+        dd = cc[ids] - cc[i]
+        h = np.sqrt(area[i])
+        dx, dy = dd[:, 0], dd[:, 1]
+        X = np.column_stack([dx / h, dy / h,
+                             (dx * dx + cv[ids, 0, 0] - cv[i, 0, 0]) / h ** 2,
+                             (dx * dy + cv[ids, 0, 1] - cv[i, 0, 1]) / h ** 2,
+                             (dy * dy + cv[ids, 1, 1] - cv[i, 1, 1]) / h ** 2])[:, :dim]
+        fit, _, rank, s = np.linalg.lstsq(X, values[ids] - values[i], rcond=None)
+        if rank < dim or s[-1] / s[0] < 1e-12:
+            raise ValueError(f'Rank-deficient {order} reconstruction for element {i}')
+        coef[i, :dim] = fit / np.array([h, h, h * h, h * h, h * h])[:dim]
+    return coef
+
+
+@pytest.mark.parametrize('order', ['linear', 'quadratic'])
+@pytest.mark.parametrize('n,jitter', [(3, .15), (6, .15), (9, .3)])
+def test_operator_matches_loop_reference(order, n, jitter):
+    nodes, elem = lattice(n, jitter=jitter, seed=n)
+    v = np.random.default_rng(1).normal(size=elem.shape[1])
+    ref = _reconstruct_loop(nodes, elem, v, order)
+    got = reconstruct(nodes, elem, v, order).coef
+    assert np.allclose(got, ref, rtol=1e-10, atol=1e-10 * np.abs(ref).max())
+
+
+def test_operator_raises_like_loop():
+    nodes = np.array([[0., 1., 0.], [0., 0., 1.]])        # a single triangle
+    elem = np.array([[0], [1], [2]])
+    with pytest.raises(ValueError, match='has only 0 neighbours'):
+        reconstruct(nodes, elem, np.ones(1), 'linear')
+    nodes, elem = lattice(1, jitter=0)                      # two triangles: 1 neighbour each
+    with pytest.raises(ValueError, match='element 0 has only 1 neighbours'):
+        reconstruct(nodes, elem, np.ones(2), 'linear')
+
+
+@pytest.mark.parametrize('order', ['linear', 'quadratic'])
+@pytest.mark.parametrize('normalization', ['sampled', 'physical'])
+def test_weights_operator_matches_loop_deposits(order, normalization):
+    """Weights.apply with the one-matrix operator equals the pre-WP24 deposit formula,
+    including partial coverage and several fields at once."""
+    from mesh_interpolation_tools.weights import grid_weights, triangle_weights
+    nodes, elem = lattice(7, seed=3)
+    rng = np.random.default_rng(2)
+    V = rng.normal(size=(elem.shape[1], 3))
+    gx, gy = np.linspace(-.05, .8, 10), np.linspace(.1, 1.1, 8)   # partial coverage
+    nt, et = lattice(4, seed=5)
+    for w in (grid_weights(nodes, elem, gx, gy, k=3, reconstruction=order),
+              triangle_weights(nodes, elem, nt * .9 + .05, et, k=3, reconstruction=order)):
+        colsum_b = np.asarray(w.matrix.sum(axis=0)).ravel()
+        colsum_m = np.column_stack([np.asarray(m.sum(axis=0)).ravel() for m in w.moments])
+        ref = []
+        for f in range(V.shape[1]):
+            c = _reconstruct_loop(nodes, elem, V[:, f], order)[:, :len(w.moments)]
+            shift = -np.divide((c * colsum_m).sum(1), colsum_b, out=np.zeros_like(colsum_b),
+                               where=colsum_b > 0)
+            S = w.matrix @ (V[:, f] + shift)
+            for m, cm in zip(w.moments, c.T):
+                S = S + m @ cm
+            ref.append(S)
+        ref = np.column_stack(ref)
+        got = w.deposits(V)
+        assert np.allclose(got, ref, rtol=1e-10, atol=1e-12 * np.abs(ref).max())
+        q = w.apply(V, normalization=normalization)
+        assert q.shape == w.target_shape + (3,)

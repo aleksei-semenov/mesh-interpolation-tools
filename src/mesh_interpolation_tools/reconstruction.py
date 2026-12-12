@@ -21,6 +21,12 @@ rank-deficient or ill-conditioned fit raises an error instead of falling back
 silently to a lower order. No limiter is applied: linear and quadratic
 reconstructions may create new extrema near discontinuities.
 
+The fit depends only on the mesh geometry: the coefficients are linear in the
+element averages, c_m = G_m v. ``reconstruction_operator`` builds the sparse
+matrices G_m once (stencils from sparse adjacency products, pseudo-inverses from a
+batched SVD, no Python loop over triangles); ``reconstruct`` applies them, and
+``weights.Weights.operator`` folds them into one remapping matrix.
+
 When the reconstruction is sampled at the child centroids (``sample_values``),
 the samples of each parent are shifted by a constant so that their mean equals
 the element average. The centroid rule is exact for linear functions, so this
@@ -34,8 +40,12 @@ constant reconstruction.
 from collections import namedtuple
 
 import numpy as np
+import scipy.sparse as sp
 
 RECONSTRUCTIONS = ('constant', 'linear', 'quadratic')
+DIMS = {'constant': 0, 'linear': 2, 'quadratic': 5}
+MAX_EXPANSIONS = 3
+RCOND_MIN = 1e-12          # smallest accepted s_min / s_max of a fit
 
 Reconstruction = namedtuple('Reconstruction', 'order values centroids moments coef')
 
@@ -64,7 +74,114 @@ def _check(order):
         raise ValueError(f"reconstruction must be one of {RECONSTRUCTIONS}, got {order!r}")
 
 
-def reconstruct(nodes, elem, elem_values, order='constant'):
+def _offdiag_pattern(A, diag_cols=None):
+    """0/1 CSR pattern of A without the 'diagonal' entries (row r, column diag_cols[r])."""
+    A = sp.coo_matrix(A)
+    cols = np.arange(A.shape[0]) if diag_cols is None else diag_cols
+    keep = A.col != cols[A.row]
+    P = sp.csr_matrix((np.ones(keep.sum()), (A.row[keep], A.col[keep])), shape=A.shape)
+    P.sum_duplicates()
+    P.data[:] = 1.0
+    P.sort_indices()
+    return P
+
+
+def stencils(elem, n_nodes, order):
+    """Fit stencil of every element as a 0/1 CSR matrix (M, M) with sorted indices.
+
+    Row i holds the vertex neighbours of i; rows with fewer than ``max(2 d, d + 3)``
+    members are expanded by one ring at a time (at most three times), exactly as the
+    breadth-first search of the original per-element loop.
+    """
+    tri = np.asarray(elem).T
+    m = len(tri)
+    dim = DIMS[order]
+    need = max(2 * dim, dim + 3)
+    E = sp.csr_matrix((np.ones(3 * m), (np.repeat(np.arange(m), 3), tri.ravel())), shape=(m, n_nodes))
+    N1 = _offdiag_pattern(E @ E.T)
+    counts = np.diff(N1.indptr)
+    todo = np.flatnonzero(counts < need)
+    base = N1.tocoo()
+    keep = counts[base.row] >= need
+    rows, cols = [base.row[keep]], [base.col[keep]]
+    P = N1[todo]
+    for it in range(MAX_EXPANSIONS):
+        if len(todo) == 0:
+            break
+        P = _offdiag_pattern(P + P @ N1, diag_cols=todo)
+        cnt = np.diff(P.indptr)
+        done = (cnt >= need) | (it == MAX_EXPANSIONS - 1)
+        Pd = P[np.flatnonzero(done)].tocoo()
+        rows.append(todo[done][Pd.row])
+        cols.append(Pd.col)
+        todo, P = todo[~done], P[np.flatnonzero(~done)]
+    if len(todo):                                   # no expansion was needed at all
+        Pd = P.tocoo()
+        rows.append(todo[Pd.row])
+        cols.append(Pd.col)
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    S = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(m, m))
+    S.sort_indices()
+    return S
+
+
+def reconstruction_operator(nodes, elem, order):
+    """Sparse coefficient operators (G_1, ..., G_d) with coef[:, m] = G_m @ elem_values.
+
+    Depends only on the mesh: build once, apply to any number of fields. Raises the
+    same errors as the per-element fit (too few neighbours, rank-deficient or
+    ill-conditioned fit), for the first offending element. 'constant' gives ().
+    """
+    _check(order)
+    if order == 'constant':
+        return ()
+    dim = DIMS[order]
+    pts = np.asarray(nodes, float).T
+    tri = np.asarray(elem).T
+    ts = pts[tri]
+    cc, cv = parent_geometry(ts)
+    m = len(tri)
+    area = 0.5 * np.abs((ts[:, 1, 0] - ts[:, 0, 0]) * (ts[:, 2, 1] - ts[:, 0, 1])
+                        - (ts[:, 2, 0] - ts[:, 0, 0]) * (ts[:, 1, 1] - ts[:, 0, 1]))
+    h = np.sqrt(area)
+    scale = np.stack([h, h, h * h, h * h, h * h])[:dim]           # (dim, M)
+    S = stencils(elem, len(pts), order)
+    n = np.diff(S.indptr)
+    data = np.zeros((dim, S.nnz))
+    diag = np.zeros((dim, m))
+    failures = {int(i): f'{order} reconstruction: element {i} has only {n[i]} neighbours'
+                for i in np.flatnonzero(n < dim)}
+    for size in np.unique(n[n >= dim]):
+        el = np.flatnonzero(n == size)
+        pos = S.indptr[el][:, None] + np.arange(size)                # (Mb, size) into S.indices
+        ids = S.indices[pos]
+        dx = cc[ids, 0] - cc[el, None, 0]
+        dy = cc[ids, 1] - cc[el, None, 1]
+        hh = h[el, None]
+        cols = [dx / hh, dy / hh,
+                (dx * dx + cv[ids, 0, 0] - cv[el, None, 0, 0]) / hh ** 2,
+                (dx * dy + cv[ids, 0, 1] - cv[el, None, 0, 1]) / hh ** 2,
+                (dy * dy + cv[ids, 1, 1] - cv[el, None, 1, 1]) / hh ** 2]
+        X = np.stack(cols[:dim], axis=-1)                           # (Mb, size, dim)
+        U, s, Vt = np.linalg.svd(X, full_matrices=False)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            rank = (s > np.finfo(float).eps * max(size, dim) * s[:, :1]).sum(axis=1)
+            bad = (rank < dim) | ~(s[:, -1] / s[:, 0] >= RCOND_MIN)
+            inv_s = np.where(bad[:, None], 0.0, 1.0 / s)
+        for i in el[bad]:
+            failures.setdefault(int(i), f'Rank-deficient {order} reconstruction for element {i}; '
+                                        'use a larger or better-shaped mesh, or a lower order')
+        pinv = np.einsum('bji,bj,bkj->bik', Vt, inv_s, U)            # (Mb, dim, size)
+        coef = pinv / scale[:, el].T[:, :, None]
+        data[:, pos] = coef.transpose(1, 0, 2)
+        diag[:, el] = -coef.sum(axis=2).T                            # the fit is to v_ids - v_i
+    if failures:
+        raise ValueError(failures[min(failures)])
+    return tuple((sp.csr_matrix((data[c], S.indices, S.indptr), shape=(m, m))
+                  + sp.diags(diag[c])).tocsr() for c in range(dim))
+
+
+def reconstruct(nodes, elem, elem_values, order='constant', operator=None):
     """Fit a mean-preserving reconstruction of ``order`` to element averages.
 
     Parameters
@@ -73,48 +190,20 @@ def reconstruct(nodes, elem, elem_values, order='constant'):
     elem : (3, M) array
     elem_values : (M,) array of element averages
     order : 'constant', 'linear' or 'quadratic'
+    operator : optional result of ``reconstruction_operator`` for this mesh and order,
+        to avoid rebuilding it for every field
     """
     _check(order)
     pts = np.asarray(nodes, float).T
     tri = np.asarray(elem).T
     values = np.asarray(elem_values, float)
-    ts = pts[tri]                                  # (M, 3, 2)
-    cc, cv = parent_geometry(ts)
-    n = len(tri)
-    coef = np.zeros((n, 5))
+    cc, cv = parent_geometry(pts[tri])
+    coef = np.zeros((len(tri), 5))
     if order == 'constant':
         return Reconstruction(order, values, cc, cv, coef)
-    area = 0.5 * np.abs((ts[:, 1, 0] - ts[:, 0, 0]) * (ts[:, 2, 1] - ts[:, 0, 1])
-                        - (ts[:, 2, 0] - ts[:, 0, 0]) * (ts[:, 1, 1] - ts[:, 0, 1]))
-    vertex = [set() for _ in range(len(pts))]
-    for i, t in enumerate(tri):
-        for v in t:
-            vertex[v].add(i)
-    neigh = [set().union(*(vertex[v] for v in t)) - {i} for i, t in enumerate(tri)]
-    dim = 2 if order == 'linear' else 5
-    for i in range(n):
-        pool = set(neigh[i])
-        frontier = set(pool)
-        for _ in range(3):
-            if len(pool) >= max(2 * dim, dim + 3):
-                break
-            frontier = set().union(*(neigh[j] for j in frontier)) - pool - {i} if frontier else set()
-            pool |= frontier
-        ids = np.array(sorted(pool), dtype=int)
-        if len(ids) < dim:
-            raise ValueError(f'{order} reconstruction: element {i} has only {len(ids)} neighbours')
-        dd = cc[ids] - cc[i]
-        h = np.sqrt(area[i])
-        dx, dy = dd[:, 0], dd[:, 1]
-        X = np.column_stack([dx / h, dy / h,
-                             (dx * dx + cv[ids, 0, 0] - cv[i, 0, 0]) / h ** 2,
-                             (dx * dy + cv[ids, 0, 1] - cv[i, 0, 1]) / h ** 2,
-                             (dy * dy + cv[ids, 1, 1] - cv[i, 1, 1]) / h ** 2])[:, :dim]
-        fit, _, rank, s = np.linalg.lstsq(X, values[ids] - values[i], rcond=None)
-        if rank < dim or s[-1] / s[0] < 1e-12:
-            raise ValueError(f'Rank-deficient {order} reconstruction for element {i}; '
-                             'use a larger or better-shaped mesh, or a lower order')
-        coef[i, :dim] = fit / np.array([h, h, h * h, h * h, h * h])[:dim]
+    G = reconstruction_operator(nodes, elem, order) if operator is None else operator
+    for c, g in enumerate(G):
+        coef[:, c] = g @ values
     return Reconstruction(order, values, cc, cv, coef)
 
 

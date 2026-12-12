@@ -290,7 +290,8 @@ def _process_weights_chunk_arb(weight_chunk, elem_values, grid_shape):
 
 def tri2arb(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
             grid_size=100, elem_area=None, n_processes=None, *,
-            reconstruction='constant', normalization='sampled', elem_values=None):
+            reconstruction='constant', normalization='sampled', elem_values=None,
+            executor='thread'):
     """
     Conservative interpolation from triangular mesh to (possibly non-uniform) structured grid.
 
@@ -307,8 +308,12 @@ def tri2arb(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
     elem_area : (elem_n,) array, optional
         Precomputed element areas.
     n_processes : int, optional
-        Accepted for compatibility. The weights are computed by the vectorised sparse
-        core (``mesh_interpolation_tools.weights``), which currently runs serially.
+        Workers of the vectorised sparse core (``mesh_interpolation_tools.weights``):
+        None or 1 serial (default), -1 all logical CPUs, n > 1 that many. The weights
+        are bit-identical for every value.
+    executor : {'thread', 'process'}, optional
+        Thread pool (default) or process pool for the weights; 'process' is not limited
+        by the GIL but needs an ``if __name__ == "__main__":`` guard on Windows/macOS.
     reconstruction : {'constant', 'linear', 'quadratic'}, optional
         Sub-element reconstruction of the source field (default 'constant': each
         child carries the element average). See ``mesh_interpolation_tools.reconstruction``.
@@ -334,7 +339,8 @@ def tri2arb(nodes, elem, field_at_nodes, grid_x=None, grid_y=None,
     # sparse, vectorised weights (weights.py); same result as the list-based
     # calculate/apply functions above, at a fraction of the time and memory
     weights = grid_weights(nodes, elem, grid_x, grid_y, elem_area=elem_area,
-                           reconstruction=reconstruction)
+                           reconstruction=reconstruction, workers=n_processes,
+                           executor=executor)
     heatmap = weights.apply(elem_values, normalization=normalization, empty=0.0)
 
     return grid_x, grid_y, heatmap
