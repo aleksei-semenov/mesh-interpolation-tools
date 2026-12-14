@@ -10,7 +10,8 @@ This package is designed for geophysical and climate applications where flux con
 * **Triangular → Regular grid** (`tri2reg`)
 * **Triangular → Arbitrary rectangular grid** (`tri2arb`)
 * **Triangular → Triangular mesh** (`tri2tri`)
-* **Spherical triangular mesh → HEALPix** (`tri2healpix`)
+* **Spherical triangular mesh → HEALPix** (`healpix_weights`, `tri2healpix`)
+* **Spherical triangular mesh → longitude–latitude grid** (`lonlat_weights`)
 
 All methods conserve integrals of the interpolated field.
 
@@ -24,15 +25,17 @@ Install directly from GitHub:
 pip install "git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"
 ```
 
+All interpolation functions, including HEALPix, need only NumPy, SciPy and Matplotlib and
+run on Windows, Linux and macOS.
+
 Optional extras:
 
 ```powershell
-pip install "mesh-interpolation-tools[healpix] @ git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"  # HEALPix (healpy)
+pip install "mesh-interpolation-tools[healpix] @ git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"  # healpy, e.g. to plot HEALPix maps
 pip install "mesh-interpolation-tools[jax] @ git+https://github.com/aleksei-semenov/mesh_interpolation_tools.git"      # + JAX version
 ```
 
-> `healpy` provides no Windows wheels — use Linux, macOS or WSL for HEALPix interpolation.
-> The 2D tools (`tri2reg`, `tri2arb`, `tri2tri`) work everywhere.
+> `healpy` and the JAX version, which uses it, are not available on Windows (no wheels).
 
 For development (editable install):
 
@@ -172,17 +175,50 @@ moderate meshes because each process has to start up. Each worker holds one chun
 children at a time. Applying the weights is a single sparse product of a few
 milliseconds, limited by memory bandwidth, so it is not threaded. Pass many fields at
 once as an (M, F) array.
-`tri2healpix` (list-based) parallelises with `multiprocessing` via `n_processes`.
+The spherical functions below take the same arguments.
 
 ---
 
-### 4. Spherical triangular mesh → HEALPix
+### 4. Spherical triangular mesh → HEALPix or longitude–latitude grid
 
 ```python
-from mesh_interpolation_tools.tri2healpix import conservative_interp_spherical_tri2healpix
+import numpy as np
+from mesh_interpolation_tools import healpix_weights, lonlat_to_xyz, lonlat_weights
+from mesh_interpolation_tools.reconstruction import element_values_from_nodes
+
+nodes = lonlat_to_xyz(lon, lat)                          # degrees; degrees=False for radians
+elem_values = element_values_from_nodes(field, elem)     # or values given on the triangles
+
+w = healpix_weights(nodes, elem, nside=256, nest=True)   # RING order without nest=True
+q = w.apply(elem_values)                                 # (12 * nside**2,)
+
+w = lonlat_weights(nodes, elem, np.linspace(-180, 180, 1441), np.linspace(-90, 90, 721))
+q = w.apply(elem_values)                                 # (720, 1440)
+```
+
+`nodes` are Cartesian coordinates (3, N); `elem` (3, M) holds node indices that start at 0
+(subtract 1 from FESOM files). `Weights.apply`, `workers=` and `k=` work as for planar meshes.
+
+* The children of every triangle sum to its exact spherical area, so the integral is
+  conserved for every mesh and depth. All areas are in steradians.
+* Only points are located in the target, never edges. Triangles may cross the date line or
+  contain a pole, and no HEALPix pixel boundaries are needed.
+* Cells that the mesh does not cover, such as land in an ocean mesh, are NaN.
+* Longitude–latitude cells become very narrow at the poles. The automatic depth follows
+  them up to `max_k=6`; beyond that, single cells next to a pole can stay empty.
+* The source field is constant on every triangle; linear and quadratic reconstructions are
+  available for planar meshes only.
+
+For one field on HEALPix there is also a single call:
+
+```python
+from mesh_interpolation_tools import conservative_interp_spherical_tri2healpix
 
 healpix_map = conservative_interp_spherical_tri2healpix(nodes, elem, field, nside=32)
 ```
+
+> Until December 2026 `tri2healpix` used wrong triangle areas (zero up to rounding).
+> Please recompute HEALPix maps made with earlier versions.
 
 ---
 

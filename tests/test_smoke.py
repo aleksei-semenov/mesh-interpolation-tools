@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 from scipy.spatial import Delaunay
 
 import mesh_interpolation_tools as mit
@@ -39,6 +38,8 @@ def test_tri2tri():
     assert np.asarray(out).size > 0
 
 
-def test_healpix_import():
-    pytest.importorskip("healpy")
-    assert callable(mit.conservative_interp_spherical_tri2healpix)
+def test_healpix():
+    nodes = mit.lonlat_to_xyz([0, 120, -120, 0], [-20, -20, -20, 90])
+    elem = np.array([[0, 0, 0, 1], [1, 1, 2, 2], [2, 3, 3, 3]])  # closed: a tetrahedron
+    out = mit.conservative_interp_spherical_tri2healpix(nodes, elem, np.ones(4), 2)
+    np.testing.assert_allclose(out, np.ones(48))

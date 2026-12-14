@@ -12,6 +12,10 @@ builds B directly as a ``scipy.sparse`` CSR matrix:
 - (cell, triangle) pairs are reduced per chunk of children, so the memory is bounded
   by the chunk size and by the number of non-zeros of B, which does not grow with 4^k.
 
+Spherical meshes (``mesh_interpolation_tools.sphere``) use the same core. Only the two
+geometric steps are exchanged: the generation of the children (``planar_children`` here,
+``spherical_children`` there) and their location in the target.
+
 For the linear and quadratic reconstructions (``mesh_interpolation_tools.reconstruction``)
 the module also stores "moment" matrices M^m[j, i] = sum over the children of i in j of
 (child area * phi_m(child centroid)), with phi = (dx, dy, dx^2 - C_xx, dx dy - C_xy,
@@ -88,15 +92,31 @@ def triangle_areas(V):
                         - (V[:, 2, 0] - V[:, 0, 0]) * (V[:, 1, 1] - V[:, 0, 1]))
 
 
+def planar_children(V, areas, lam):
+    """Centroids (n m, 2) and areas (n m,) of the children of planar triangles V (n, 3, 2).
+
+    lam: the (m, 3) template of ``child_barycentric``. All children of a triangle have
+    the same area.
+    """
+    m = len(lam)
+    return np.einsum('ql,nld->nqd', lam, V).reshape(-1, 2), np.repeat(areas / m, m)
+
+
+def longest_edges(V):
+    """Longest edge of every triangle V (M, 3, d), d = 2 or 3."""
+    edges = np.stack([V[:, 0] - V[:, 1], V[:, 1] - V[:, 2], V[:, 2] - V[:, 0]], axis=1)
+    return np.sqrt((edges ** 2).sum(-1)).max(axis=1)
+
+
 def subdivision_levels(V, target_cell_size, min_k=0, max_k=MAX_K):
-    """The package's ``compute_required_subdivisions``, vectorised over triangles V (M, 3, 2).
+    """The package's ``compute_required_subdivisions``, vectorised over triangles V (M, 3, d).
 
     k = ceil(log2(d / (0.5 h))) clipped to [min_k, max_k], with d the longest edge and
-    h the target cell size; k = min_k when d < 1e-12 or d <= 0.5 h.
+    h the target cell size (one value, or one per triangle); k = min_k when d < 1e-12 or
+    d <= 0.5 h.
     """
-    edges = np.stack([V[:, 0] - V[:, 1], V[:, 1] - V[:, 2], V[:, 2] - V[:, 0]], axis=1)
-    d = np.sqrt((edges ** 2).sum(-1)).max(axis=1)
-    ratio = d / (0.5 * max(target_cell_size, EPS))
+    d = longest_edges(V)
+    ratio = d / (0.5 * np.maximum(target_cell_size, EPS))
     capped = np.minimum(ratio, 2.0 ** max_k)
     lg = np.log2(np.maximum(capped, 1.0))
     near = np.abs(lg - np.round(lg)) < 1e-9          # use math.log2 like the package near powers of 2
@@ -117,7 +137,8 @@ class Weights:
     source_areas    : source triangle areas
     k               : subdivision depth per source triangle
     retained_samples: children of each source triangle that fall inside the target
-    nodes, elem     : the source mesh (package convention (2, N), (3, M)), for the reconstruction
+    nodes, elem     : the source mesh (package convention (2, N), (3, M)), for the reconstruction;
+                      spherical meshes: unit vectors (3, N), and all areas in steradians
     reconstruction  : 'constant', 'linear' or 'quadratic'
 
     ``operator()`` gives the remapping matrix R with S = R q (built once, cached).
@@ -248,9 +269,11 @@ def _patches(k, n):
 
 
 def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples, workers=1,
-                executor='thread'):
+                executor='thread', children=planar_children):
     """Build B and the moment matrices from the children of V, patch by patch.
 
+    children(V, areas, lam) returns the child centroids and child areas of a chunk of
+    triangles; locate(points) returns the target cell of every point, -1 outside.
     The triangles are split into ``workers`` contiguous patches of about equal sample
     count. All children of a triangle are reduced in one chunk of one patch, so B, the
     moments and the retained counts are bit-identical for every number of workers and
@@ -260,7 +283,7 @@ def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples, wo
         raise ValueError(f'executor must be one of {EXECUTORS}')
     n, n_mom = len(V), N_MOMENTS[reconstruction]
     patches = _patches(k, resolve_workers(workers))
-    args = [(V[a:b], areas[a:b], k[a:b], locate, n_target, reconstruction, chunk_samples)
+    args = [(V[a:b], areas[a:b], k[a:b], locate, n_target, reconstruction, chunk_samples, children)
             for a, b in patches]
     if len(patches) == 1:
         parts = [_accumulate_patch(*args[0])]
@@ -277,7 +300,7 @@ def _accumulate(V, areas, k, locate, n_target, reconstruction, chunk_samples, wo
     return mats[0], tuple(mats[1:]), retained
 
 
-def _accumulate_patch(V, areas, k, locate, n_target, reconstruction, chunk_samples):
+def _accumulate_patch(V, areas, k, locate, n_target, reconstruction, chunk_samples, children):
     """Triplets (rows, local cols, data) and retained counts of the children of V, by chunks."""
     n = len(V)
     n_mom = N_MOMENTS[reconstruction]
@@ -292,12 +315,11 @@ def _accumulate_patch(V, areas, k, locate, n_target, reconstruction, chunk_sampl
         step = max(1, chunk_samples // m)
         for a in range(0, len(ids), step):
             sel = ids[a:a + step]
-            pts = np.einsum('ql,nld->nqd', lam, V[sel]).reshape(-1, 2)
+            pts, sub = children(V[sel], areas[sel], lam)
             cell = locate(pts)
             col = np.repeat(sel, m)
             ok = cell >= 0
-            cell, col, pts = cell[ok], col[ok], pts[ok]
-            sub = (areas[sel] / m)[np.searchsorted(sel, col)]
+            cell, col, pts, sub = cell[ok], col[ok], pts[ok], sub[ok]
             values = [sub]
             if n_mom:
                 dx = pts[:, 0] - cc[col, 0]

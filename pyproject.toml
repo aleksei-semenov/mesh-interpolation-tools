@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 
-# Core dependencies: enough for tri2reg, tri2arb and tri2tri.
+# Core dependencies: enough for everything except the JAX module.
 dependencies = [
     "numpy",
     "scipy",
@@ -31,7 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# HEALPix interpolation (healpy has no Windows wheels; use Linux/macOS/WSL).
+# healpy is not needed for HEALPix interpolation, only e.g. to plot maps (no Windows wheels).
 healpix = ["healpy"]
 # JAX-accelerated HEALPix interpolation.
 jax = ["healpy", "jax"]
