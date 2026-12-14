@@ -22,8 +22,7 @@ planar meshes only.
 """
 import numpy as np
 
-from .weights import (CHUNK_SAMPLES, MAX_K, PARALLEL_DOC, Weights, _accumulate, longest_edges,
-                      subdivision_levels)
+from .weights import CHUNK_SAMPLES, MAX_K, PARALLEL_DOC, _build, child_points, longest_edges
 
 EDGE_TOL = 1e-6        # degrees: grid boundaries this close to a pole or to a full circle are closed
 
@@ -58,11 +57,12 @@ def spherical_children(V, areas, lam):
 
     The counterpart of ``weights.planar_children``; see the module docstring.
     """
-    p = np.einsum('ql,nld->nqd', lam, V)                        # centroids on the flat triangles
-    r = np.sqrt(np.einsum('nqd,nqd->nq', p, p))
+    p = child_points(V, lam)                                    # centroids on the flat triangles
+    r = np.sqrt(p[0] * p[0] + p[2] * p[2] + p[1] * p[1])
     share = 1 / (r * r * r)
     share *= (areas / share.sum(axis=1))[:, None]
-    return (p / r[..., None]).reshape(-1, 3), share.ravel()
+    p /= r
+    return p.reshape(3, -1).T, share.ravel()
 
 
 # ---------------------------------------------------------------- targets
@@ -87,28 +87,39 @@ def healpix_pixels(nside, xyz, nest=False):
     if nest and ns & (ns - 1):
         raise ValueError('nside must be a power of 2 for the NESTED order')
     x, y, z = np.asarray(xyz, float).T
-    t = np.arctan2(y, x) * (2 / np.pi)                          # longitude in quarter turns, 0 <= t < 4
-    t = np.where(t < 0, t + 4, t)
+    # Arrays are reused where possible: with several threads, memory traffic limits the speed
+    t = np.arctan2(y, x)                                        # longitude in quarter turns, 0 <= t < 4
+    t *= 2 / np.pi
+    np.add(t, 4, out=t, where=t < 0)
     t[t >= 4] = 0                                               # -1e-17 + 4 rounds to 4
-    # equatorial belt |z| <= 2/3: edges that rise (p) and fall (m) with longitude
-    p = (ns * (0.5 + t - 0.75 * z)).astype(np.int64)
-    m = (ns * (0.5 + t + 0.75 * z)).astype(np.int64)
-    # polar caps: position (a, b) inside quarter q, counted from the pole
+    # polar caps |z| > 2/3: position (a, b) inside quarter q, counted from the pole
     cap = np.flatnonzero(np.abs(z) > 2 / 3)
-    q = np.minimum(t[cap].astype(np.int64), 3)
-    f = t[cap] - q
-    s = ns * np.hypot(x[cap], y[cap]) * np.sqrt(3 / (1 + np.abs(z[cap])))      # ns sqrt(3 (1 - |z|))
+    f, zc = t[cap], z[cap]
+    q = np.minimum(f.astype(np.int64), 3)
+    f -= q
+    s = ns * np.hypot(x[cap], y[cap]) * np.sqrt(3 / (1 + np.abs(zc)))          # ns sqrt(3 (1 - |z|))
     a = np.minimum((f * s).astype(np.int64), ns - 1)
     b = np.minimum(((1 - f) * s).astype(np.int64), ns - 1)
-    north = z[cap] > 0
+    north = zc > 0
+    # equatorial belt: edges that rise (p) and fall (m) with longitude, for all points
+    h = 0.75 * z
+    t += 0.5
+    p = t - h
+    p *= ns
+    p = p.astype(np.int64)
+    t += h
+    t *= ns
+    m = t.astype(np.int64)
     if nest:
-        fp, fm = p // ns, m // ns
+        order = ns.bit_length() - 1
+        spread = _spread_bits(np.arange(ns)).take if ns <= 2 ** 14 else _spread_bits     # a table is faster
+        fp, fm = p >> order, m >> order
         face = np.where(fp == fm, fp | 4, np.where(fp < fm, fp, fm + 8))
-        ix, iy = m % ns, ns - 1 - p % ns
+        ix, iy = m & (ns - 1), ns - 1 - (p & (ns - 1))
         face[cap] = np.where(north, q, q + 8)
         ix[cap] = np.where(north, ns - 1 - b, a)
         iy[cap] = np.where(north, ns - 1 - a, b)
-        return face * ns * ns + _spread_bits(ix) + 2 * _spread_bits(iy)
+        return (face << 2 * order) + spread(ix) + 2 * spread(iy)
     ring = ns + 1 + p - m                                       # 1 at z = 2/3, 2 ns + 1 at z = -2/3
     pix = 2 * ns * (ns - 1) + (ring - 1) * 4 * ns + (p + m - ns + 1) // 2 % (4 * ns)
     i = a + b + 1                                               # ring counted from the nearer pole
@@ -199,17 +210,8 @@ def _sphere_weights(nodes, elem, locate, k, max_k, elem_area, chunk_samples, wor
     r = np.sqrt((nodes ** 2).sum(axis=0))
     if not ((r > 0) & np.isfinite(r)).all():
         raise ValueError('nodes must be finite and differ from the centre of the sphere')
-    nodes = nodes / r
-    V = nodes.T[elem.T]                                         # (M, 3, 3)
-    areas = spherical_triangle_areas(V) if elem_area is None else np.asarray(elem_area, float)
-    if k is None:
-        k = subdivision_levels(V, locate.cell_width(V), max_k=max_k)
-    else:
-        k = np.full(len(V), int(k))
-    target_areas = locate.areas()
-    B, moments, retained = _accumulate(V, areas, k, locate, len(target_areas), 'constant', chunk_samples,
-                                       workers, executor, spherical_children)
-    return Weights(B, moments, target_areas, locate.shape, areas, k, retained, nodes, elem)
+    return _build(nodes / r, elem, locate, k, max_k, elem_area, 'constant', chunk_samples, workers, executor,
+                  area=spherical_triangle_areas, children=spherical_children)
 
 
 def healpix_weights(nodes, elem, nside, *, nest=False, k=None, max_k=MAX_K, elem_area=None,

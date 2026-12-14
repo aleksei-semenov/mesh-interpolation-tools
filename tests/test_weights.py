@@ -1,5 +1,6 @@
 """The sparse core (weights.py) must reproduce the list-based weight functions."""
 import importlib
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -7,7 +8,8 @@ import scipy.sparse as sp
 from scipy.spatial import Delaunay
 
 from mesh_interpolation_tools import conservative_interp_tri2tri, grid_weights, tri2arb, tri2reg, triangle_weights
-from mesh_interpolation_tools.weights import child_barycentric, subdivision_levels
+from mesh_interpolation_tools.weights import (_accumulate, _by_blocks, _entries, child_barycentric,
+                                              subdivision_levels, triangle_areas)
 
 T2R = importlib.import_module('mesh_interpolation_tools.tri2reg')
 T2A = importlib.import_module('mesh_interpolation_tools.tri2arb')
@@ -141,3 +143,87 @@ def test_conservation_and_memory():
     assert w.matrix.nnz < w.n_samples / 50          # one entry per (cell, triangle), not per child
     tw = triangle_weights(nodes, elem, *lattice(4, seed=5), k=3)
     np.testing.assert_allclose(tw.sampled_area.sum(), tw.source_areas.sum(), rtol=1e-12)
+
+
+# ---------------------------------------------------------------- speed and memory of the core
+def test_alternating_depths_match_legacy():
+    """Triangles of different depth alternate, so the entries of a chunk are not contiguous."""
+    nodes, elem = lattice(8)
+    nodes[0] = nodes[0] ** 3
+    elem = elem[:, np.random.default_rng(0).permutation(elem.shape[1])]
+    g = np.linspace(0, 1, 10)
+    w = grid_weights(nodes, elem, g, g, chunk_samples=300)
+    assert len(np.unique(w.k)) > 2 and (np.diff(w.k) != 0).mean() > 0.3
+    np.testing.assert_allclose(w.matrix.toarray(),
+                               legacy_grid_matrix(T2R, 'calculate_interpolation_weights', nodes, elem, g, g),
+                               rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize('k', [0, 1, 3])
+def test_entries_match_a_plain_loop(k):
+    rng = np.random.default_rng(k)
+    n, m = 40, 4 ** k
+    cell = rng.integers(-1, 5, (n, m))
+    cell[3] = -1                                            # a triangle completely outside
+    values = [rng.random(n * m), rng.normal(size=n * m)]
+    count, retained, cells, sums = _entries(cell, k, values)
+    pos = 0
+    for i in range(n):
+        found = sorted(set(cell[i]) - {-1})
+        assert count[i] == len(found) and retained[i] == (cell[i] >= 0).sum()
+        assert cells[pos:pos + len(found)].tolist() == found
+        for j, c in enumerate(found):
+            for v, total in zip(values, sums):
+                np.testing.assert_allclose(total[pos + j], v.reshape(n, m)[i][cell[i] == c].sum(), rtol=1e-13)
+        pos += len(found)
+    assert pos == len(cells)
+
+
+def test_cells_outside_the_target_raise():
+    nodes, elem = lattice(3)
+    areas, k = triangle_areas(nodes.T[elem.T]), np.ones(elem.shape[1], int)
+    for cell, valid in ((3, True), (4, False)):             # a target of 4 cells
+        args = (nodes, elem, areas, k, lambda pts: np.full(len(pts), cell), 4, 'constant', 1000)
+        if valid:
+            np.testing.assert_allclose(_accumulate(*args)[0].sum(), areas.sum())
+        else:
+            with pytest.raises(ValueError, match='outside the target'):
+                _accumulate(*args)
+
+
+def test_blocks_do_not_change_the_geometry():
+    nodes, elem = lattice(9)
+    for fn in (triangle_areas, lambda V: subdivision_levels(V, 0.02)):
+        np.testing.assert_array_equal(_by_blocks(fn, nodes, elem, size=7), fn(nodes.T[elem.T]))
+
+
+def test_apply_reuses_the_sampled_area():
+    nodes, elem = lattice(6)
+    v, g = values_for(elem), np.linspace(-0.2, 1, 7)        # first row and column: no samples
+    fields = np.column_stack([v, 2 * v])
+    w = grid_weights(nodes, elem, g, g, k=2)
+    q, q2 = w.apply(v), w.apply(fields)
+    assert np.isnan(q[0]).all() and np.isfinite(q[1:, 1:]).all()
+    np.testing.assert_array_equal(w.apply(v, empty=-9.)[0], np.full(6, -9.))
+    np.testing.assert_array_equal(w.apply(fields, empty=0.)[0], np.zeros((6, 2)))
+    area = w.sampled_area
+    np.testing.assert_array_equal(area, np.asarray(w.matrix.sum(axis=1)).ravel())
+    area[:] = -1                                            # a copy: the weights do not change
+    np.testing.assert_array_equal(w.apply(v), q)
+    np.testing.assert_array_equal(w.apply(fields), q2)
+    w.matrix = None                                         # neither B nor its row sums are needed again
+    np.testing.assert_array_equal(w.apply(v), q)
+
+
+def test_memory_of_the_build():
+    """Peak memory per non-zero: 100 bytes with (row, column, value) triplets, about half without."""
+    nodes, elem = lattice(150)
+    g = np.linspace(0, 1, 136)
+    tracemalloc.start()
+    try:
+        w = grid_weights(nodes, elem, g, g, k=1, chunk_samples=2000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    print(f'{peak / w.matrix.nnz:.0f} bytes per non-zero')
+    assert peak / w.matrix.nnz < 70

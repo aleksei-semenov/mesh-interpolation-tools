@@ -145,8 +145,10 @@ w_tri = triangle_weights(nodes_src, elem_src, nodes_tgt, elem_tgt, k=3, reconstr
 
 Memory grows with the number of (target cell, source triangle) pairs, not with the
 number of children: a 128 × 128 lattice (32 768 triangles) at k = 5, i.e. 33.5 million
-children, gives a 1.5 MB weight matrix and needs about 30 MB while it is built
-(the children are processed in chunks of 250 000, `chunk_samples=`).
+children, gives a 1.5 MB weight matrix and needs about 12 MB while it is built
+(the children are processed in chunks of 120 000, `chunk_samples=`). For large meshes,
+allow about 150 bytes per source triangle for the build when source and target have a
+similar resolution: 3 million nodes to 3 million HEALPix pixels need about 0.9 GB.
 
 For `'linear'` and `'quadratic'` reconstructions the least-squares fit depends only on
 the mesh, so its coefficients are a linear operator of the element values.
